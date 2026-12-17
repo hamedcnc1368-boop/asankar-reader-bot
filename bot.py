@@ -87,9 +87,16 @@ async def on_get(ev):
     if not hits: await ev.reply("Nothing matched that path.")
 
 
+@bot.on(events.NewMessage(func=lambda e: e.message.document is not None and e.sender_id not in OWNERS))
+async def on_stranger(ev):
+    print("file from non-owner", ev.sender_id, flush=True)
+    await ev.reply(f"This bot is private. Your Telegram id: {ev.sender_id}")
+
+
 @bot.on(events.NewMessage(pattern=r"^/(start|help)"))
 async def on_help(ev):
-    await ev.reply("Forward a ZIP or RAR file to me and I'll list everything inside it.\n/get <number> <path> pulls a file or folder out of a ZIP.")
+    print("start from", ev.sender_id, flush=True)
+    await ev.reply(f"Your id: {ev.sender_id}\n" + "Forward a ZIP or RAR file to me and I'll list everything inside it.\n/get <number> <path> pulls a file or folder out of a ZIP.")
 
 
 async def http():
