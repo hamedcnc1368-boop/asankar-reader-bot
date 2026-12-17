@@ -8,7 +8,12 @@ import asyncio, json, os, struct, zlib, io, collections
 from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.tl.types import DocumentAttributeFilename
-import archidx
+import archidx, traceback, time
+
+LOG = collections.deque(maxlen=300)
+def log(*a):
+    line = time.strftime("%H:%M:%S ") + " ".join(str(x) for x in a)
+    LOG.append(line); print(line, flush=True)
 
 CHUNK = 512 * 1024
 DATA = "/tmp/idx"; os.makedirs(DATA, exist_ok=True)
@@ -24,16 +29,28 @@ def fname(doc):
     return "file"
 
 
-def reader(msg):
+def reader(msg, stats=None):
+    cache = collections.OrderedDict()
+    async def chunk(i):
+        if i in cache:
+            cache.move_to_end(i); return cache[i]
+        buf = bytearray()
+        async for part in bot.iter_download(msg.media, offset=i * CHUNK, request_size=CHUNK, limit=1):
+            buf += part
+        if stats is not None: stats["chunks"] = stats.get("chunks", 0) + 1
+        cache[i] = bytes(buf)
+        if len(cache) > 64: cache.popitem(last=False)
+        return cache[i]
     async def read(start, length):
         if length <= 0: return b""
-        aligned = start - start % CHUNK
-        buf = bytearray()
-        async for part in bot.iter_download(msg.media, offset=aligned, request_size=CHUNK):
-            buf += part
-            if aligned + len(buf) >= start + length: break
-        o = start - aligned
-        return bytes(buf[o:o + length])
+        out = bytearray(); pos = start; end = start + length
+        while pos < end:
+            c = await chunk(pos // CHUNK)
+            o = pos % CHUNK
+            if o >= len(c): break
+            piece = c[o:o + (end - pos)]
+            out += piece; pos += len(piece)
+        return bytes(out)
     return read
 
 
@@ -50,13 +67,20 @@ def summary(name, entries):
 @bot.on(events.NewMessage(func=lambda e: e.message.document is not None and e.sender_id in OWNERS))
 async def on_file(ev):
     m = ev.message; name = fname(m.document); size = m.document.size
-    read = reader(m)
+    log("file", name, size, "from", ev.sender_id, "chat", ev.chat_id)
+    status = await ev.reply(f"Got {name} ({size/1e6:.0f} MB). Reading the list of files inside...")
+    stats = {}; read = reader(m, stats); t0 = time.time()
+    async def progress(count):
+        try: await status.edit(f"Reading {name}... {count} files found so far ({int(time.time()-t0)} s)")
+        except Exception: pass
     try:
         entries, kind = await archidx.list_zip(read, size), "zip"
         if entries is None:
-            entries, kind = await archidx.list_rar5(read, size), "rar"
+            entries, kind = await archidx.list_rar5(read, size, progress), "rar"
     except Exception as e:
-        await ev.reply(f"Could not read {name}: {e}"); return
+        log("ERROR", name, traceback.format_exc())
+        await ev.reply(f"Could not read {name}: {type(e).__name__}: {e}"); return
+    log("done", name, kind, len(entries or []), "entries", stats.get("chunks"), "chunks", int(time.time()-t0), "s")
     if entries is None:
         await ev.reply(f"{name}: not a ZIP or RAR5 file (or a middle part without a table of contents)."); return
     n = len(ARCH) + 1
@@ -89,13 +113,13 @@ async def on_get(ev):
 
 @bot.on(events.NewMessage(func=lambda e: e.message.document is not None and e.sender_id not in OWNERS))
 async def on_stranger(ev):
-    print("file from non-owner", ev.sender_id, flush=True)
+    log("file from non-owner", ev.sender_id)
     await ev.reply(f"This bot is private. Your Telegram id: {ev.sender_id}")
 
 
 @bot.on(events.NewMessage(pattern=r"^/(start|help)"))
 async def on_help(ev):
-    print("start from", ev.sender_id, flush=True)
+    log("start from", ev.sender_id)
     await ev.reply(f"Your id: {ev.sender_id}\n" + "Forward a ZIP or RAR file to me and I'll list everything inside it.\n/get <number> <path> pulls a file or folder out of a ZIP.")
 
 
@@ -105,7 +129,10 @@ async def http():
     async def idx(r):
         if r.match_info["k"] != key: raise web.HTTPNotFound()
         return web.json_response([json.load(open(f"{DATA}/{f}")) for f in sorted(os.listdir(DATA))])
-    app.router.add_get("/", ok); app.router.add_get("/index/{k}", idx)
+    async def logs(r):
+        if r.match_info["k"] != key: raise web.HTTPNotFound()
+        return web.Response(text="\n".join(LOG))
+    app.router.add_get("/", ok); app.router.add_get("/index/{k}", idx); app.router.add_get("/log/{k}", logs)
     rn = web.AppRunner(app); await rn.setup()
     await web.TCPSite(rn, "0.0.0.0", int(os.environ.get("PORT", 10000))).start()
 
@@ -113,7 +140,8 @@ async def http():
 LAST = [0.0]
 @bot.on(events.NewMessage())
 async def _touch(ev):
-    import time; LAST[0] = time.time()
+    LAST[0] = time.time()
+    log("msg from", ev.sender_id, "chat", ev.chat_id, "doc" if ev.message.document else "text", (ev.raw_text or "")[:40])
 
 
 async def keepalive():
@@ -134,6 +162,7 @@ async def main():
     await http()
     asyncio.create_task(keepalive())
     await bot.start(bot_token=os.environ["BOT_TOKEN"])
+    log("bot started")
     await bot.run_until_disconnected()
 
 asyncio.run(main())

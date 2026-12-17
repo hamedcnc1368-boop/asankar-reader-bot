@@ -47,7 +47,7 @@ def _vint(b, p):
             return v, p
 
 
-async def list_rar5(read, size):
+async def list_rar5(read, size, progress=None):
     """Walk RAR5 block headers, skipping data areas. Works on a single volume."""
     if (await read(0, 8)) != b"Rar!\x1a\x07\x01\x00":
         return None
@@ -75,6 +75,7 @@ async def list_rar5(read, size):
             name = hdr[q:q + nlen].decode("utf-8", "replace")
             cont = bool(hflags & 8) or bool(hflags & 16)  # split before/after
             out.append(dict(name=name, size=usize, csize=dsize, split=cont, dir=bool(fflags & 1)))
+            if progress and len(out) % 25 == 0: await progress(len(out))
         elif htype == 5:                                # end of archive
             break
         pos += start + hsize + dsize
